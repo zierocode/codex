@@ -91,6 +91,7 @@ impl AppsRequestProcessor {
                         mcp_config.codex_home.clone(),
                         mcp_manager.codex_apps_tools_cache(),
                         mcp_manager.tool_catalog_cache(),
+                        codex_mcp::McpStartupStrategy::Eager,
                         cache_key.clone(),
                         mcp_config.prefix_mcp_tool_names,
                         mcp_config.client_elicitation_capability.clone(),

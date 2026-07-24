@@ -166,6 +166,8 @@ pub enum Feature {
     ToolSearch,
     /// Removed compatibility flag. MCP tools are always deferred when tool_search is available.
     ToolSearchAlwaysDeferMcpTools,
+    /// Defer non-required stdio MCP startup when a reusable persisted tool catalog exists.
+    LazyMcpStartup,
     /// Expose MCP model-visible namespaces without the legacy `mcp__` prefix.
     NonPrefixedMcpToolNames,
     /// Enable discoverable tool suggestions for apps.
@@ -1098,6 +1100,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "tool_search_always_defer_mcp_tools",
         stage: Stage::Removed,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::LazyMcpStartup,
+        key: "lazy_mcp_startup",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::NonPrefixedMcpToolNames,

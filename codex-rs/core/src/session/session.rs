@@ -1226,6 +1226,7 @@ impl Session {
                 config.codex_home.to_path_buf(),
                 sess.services.mcp_manager.codex_apps_tools_cache(),
                 sess.services.mcp_manager.tool_catalog_cache(),
+                mcp_projection.config.startup_strategy,
                 connector_runtime_context_key(auth),
                 config.prefix_mcp_tool_names(),
                 mcp_projection

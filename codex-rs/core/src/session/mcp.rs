@@ -458,6 +458,7 @@ impl Session {
             mcp_config.codex_home.clone(),
             self.services.mcp_manager.codex_apps_tools_cache(),
             self.services.mcp_manager.tool_catalog_cache(),
+            mcp_config.startup_strategy,
             connector_runtime_context_key(auth.as_ref()),
             mcp_config.prefix_mcp_tool_names,
             mcp_config.client_elicitation_capability.clone(),

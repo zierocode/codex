@@ -287,6 +287,7 @@ struct ManagedClientStartup {
     client_elicitation_capability: ElicitationCapability,
     supports_openai_form_elicitation: bool,
     cancel_token: CancellationToken,
+    startup_started: Arc<AtomicBool>,
     startup_complete: Arc<AtomicBool>,
 }
 
@@ -307,6 +308,7 @@ impl ManagedClientStartup {
             client_elicitation_capability,
             supports_openai_form_elicitation,
             cancel_token,
+            startup_started,
             startup_complete,
         } = self.clone();
         let is_codex_apps_mcp_server = server_name == CODEX_APPS_MCP_SERVER_NAME;
@@ -323,6 +325,7 @@ impl ManagedClientStartup {
             .as_ref()
             .map(McpToolCatalogCacheContext::begin_fetch);
         async move {
+            startup_started.store(true, Ordering::Release);
             let refresh_start = is_codex_apps_mcp_server.then(Instant::now);
             let outcome = match async {
                 if let Err(error) = validate_mcp_server_name(&server_name) {
@@ -405,6 +408,7 @@ pub(crate) struct AsyncManagedClient {
     pub(crate) codex_apps_tools_cache_context: Option<ConnectorRuntimeContext<ToolInfo>>,
     pub(crate) tool_catalog_cache_context: Option<McpToolCatalogCacheContext>,
     pub(crate) tool_filter: ToolFilter,
+    pub(crate) startup_started: Arc<AtomicBool>,
     pub(crate) startup_complete: Arc<AtomicBool>,
     pub(crate) startup_reconnect: Option<Arc<CodexAppsStartupReconnect>>,
     pub(crate) tool_plugin_provenance: Arc<ToolPluginProvenance>,
@@ -448,6 +452,7 @@ impl AsyncManagedClient {
         } else {
             None
         };
+        let startup_started = Arc::new(AtomicBool::new(false));
         let startup_complete = Arc::new(AtomicBool::new(false));
         let startup = Arc::new(ManagedClientStartup {
             server_name,
@@ -464,6 +469,7 @@ impl AsyncManagedClient {
             client_elicitation_capability,
             supports_openai_form_elicitation,
             cancel_token: cancel_token.clone(),
+            startup_started: Arc::clone(&startup_started),
             startup_complete: Arc::clone(&startup_complete),
         });
         let client = startup.start();
@@ -478,19 +484,6 @@ impl AsyncManagedClient {
                     ),
             )
         });
-        if codex_apps_tools_cache_context
-            .as_ref()
-            .is_some_and(ConnectorRuntimeContext::has_current_tools)
-            || tool_catalog_cache_context
-                .as_ref()
-                .is_some_and(McpToolCatalogCacheContext::has_tools)
-        {
-            let startup_task = client.clone();
-            tokio::spawn(async move {
-                let _ = startup_task.await;
-            });
-        }
-
         Self {
             client,
             is_codex_apps_mcp_server,
@@ -498,6 +491,7 @@ impl AsyncManagedClient {
             codex_apps_tools_cache_context,
             tool_catalog_cache_context,
             tool_filter,
+            startup_started,
             startup_complete,
             startup_reconnect,
             tool_plugin_provenance,
@@ -530,6 +524,9 @@ impl AsyncManagedClient {
 
     pub(crate) async fn shutdown(&self) {
         self.cancel_token.cancel();
+        if !self.startup_started.load(Ordering::Acquire) {
+            return;
+        }
         match self.client().await {
             Ok(client) => client.client.shutdown().await,
             Err(StartupOutcomeError::Cancelled) => {}

@@ -1632,6 +1632,11 @@ impl Config {
             use_legacy_landlock: self.features.use_legacy_landlock(),
             apps_enabled: self.features.enabled(Feature::Apps),
             prefix_mcp_tool_names: self.prefix_mcp_tool_names(),
+            startup_strategy: if self.features.enabled(Feature::LazyMcpStartup) {
+                codex_mcp::McpStartupStrategy::LazyWithPersistentCatalog
+            } else {
+                codex_mcp::McpStartupStrategy::Eager
+            },
             client_elicitation_capability: if self.features.enabled(Feature::AuthElicitation) {
                 ElicitationCapability {
                     form: Some(FormElicitationCapability::default()),

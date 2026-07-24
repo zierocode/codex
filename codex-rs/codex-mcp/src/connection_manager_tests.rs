@@ -145,6 +145,7 @@ async fn create_ready_async_managed_client(tools: Vec<ToolInfo>) -> AsyncManaged
         codex_apps_tools_cache_context: None,
         tool_catalog_cache_context: None,
         tool_filter: ToolFilter::default(),
+        startup_started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         startup_reconnect: None,
         tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
@@ -185,6 +186,7 @@ fn create_test_manager_with_failed_apps_startup(
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             tool_filter: ToolFilter::default(),
+            startup_started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_reconnect: Some(Arc::new(CodexAppsStartupReconnect::new(reconnect_factory))),
             tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
@@ -727,6 +729,7 @@ async fn list_all_tools_uses_shared_codex_apps_cache_while_client_is_pending() {
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             tool_filter: ToolFilter::default(),
+            startup_started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup_reconnect: None,
             tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
@@ -782,6 +785,7 @@ async fn tool_catalog_cache_sanitizes_tools_and_tracks_environment_generation() 
                 Some(environment),
                 &ElicitationCapability::default(),
                 /*supports_openai_form_elicitation*/ false,
+                McpToolCatalogPersistence::Disabled,
             )
             .expect("cache context")
     };
@@ -818,6 +822,144 @@ async fn tool_catalog_cache_sanitizes_tools_and_tracks_environment_generation() 
 }
 
 #[test]
+fn tool_catalog_cache_persists_sanitized_tools_across_process_instances() {
+    let codex_home = tempdir().expect("codex home");
+    let runtime_context = McpRuntimeContext::new(
+        Arc::new(EnvironmentManager::without_environments()),
+        PathBuf::from("/tmp"),
+    );
+    let config: McpServerConfig = serde_json::from_value(serde_json::json!({
+        "command": "docs-mcp",
+    }))
+    .expect("MCP config");
+    let context = |cache: &McpToolCatalogCache| {
+        cache
+            .context(
+                "docs",
+                &config,
+                &runtime_context,
+                /*environment*/ None,
+                &ElicitationCapability::default(),
+                /*supports_openai_form_elicitation*/ false,
+                McpToolCatalogPersistence::Enabled {
+                    codex_home: codex_home.path().to_path_buf(),
+                },
+            )
+            .expect("cache context")
+    };
+
+    let writer = McpToolCatalogCache::default();
+    let writer_context = context(&writer);
+    let mut tool = create_test_tool("docs", "search");
+    tool.tool.annotations = Some(rmcp::model::ToolAnnotations::new().read_only(true));
+    writer_context.publish_if_newest(writer_context.begin_fetch(), &[tool]);
+
+    let reader = McpToolCatalogCache::default();
+    let cached_tools = context(&reader).current_tools().expect("persisted tools");
+
+    assert_eq!(
+        serde_json::to_value(cached_tools).expect("serialize cached tools"),
+        serde_json::to_value(vec![create_test_tool("docs", "search")])
+            .expect("serialize expected tools")
+    );
+}
+
+#[tokio::test]
+async fn lazy_startup_uses_persisted_catalog_until_first_live_operation() {
+    let approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
+    let codex_home = tempdir().expect("codex home");
+    let runtime_context = McpRuntimeContext::new(
+        Arc::new(EnvironmentManager::default_for_tests()),
+        codex_home.path().to_path_buf(),
+    );
+    let config: McpServerConfig = serde_json::from_value(serde_json::json!({
+        "command": "/definitely/not/an/mcp-server",
+    }))
+    .expect("MCP config");
+    let writer_cache = McpToolCatalogCache::default();
+    let writer_context = writer_cache
+        .context(
+            "docs",
+            &config,
+            &runtime_context,
+            /*resolved_environment*/ None,
+            &ElicitationCapability::default(),
+            /*supports_openai_form_elicitation*/ false,
+            McpToolCatalogPersistence::Enabled {
+                codex_home: codex_home.path().to_path_buf(),
+            },
+        )
+        .expect("cache context");
+    writer_context.publish_if_newest(
+        writer_context.begin_fetch(),
+        &[create_test_tool("docs", "search")],
+    );
+    let manager = McpConnectionManager::new(
+        &HashMap::from([("docs".to_string(), EffectiveMcpServer::configured(config))]),
+        OAuthCredentialsStoreMode::default(),
+        AuthKeyringBackendKind::default(),
+        &approval_policy,
+        String::new(),
+        /*tx_event*/ None,
+        CancellationToken::new(),
+        PermissionProfile::default(),
+        runtime_context,
+        codex_home.path().to_path_buf(),
+        ConnectorRuntimeManager::<ToolInfo>::default(),
+        McpToolCatalogCache::default(),
+        McpStartupStrategy::LazyWithPersistentCatalog,
+        ConnectorRuntimeContextKey::personal(
+            /*account_id*/ None, /*chatgpt_user_id*/ None,
+        ),
+        /*prefix_mcp_tool_names*/ true,
+        ElicitationCapability::default(),
+        /*supports_openai_form_elicitation*/ false,
+        ToolPluginProvenance::default(),
+        /*auth*/ None,
+        /*codex_apps_auth_manager*/ None,
+        /*elicitation_reviewer*/ None,
+        /*elicitation_lifecycle*/ None,
+        ElicitationRequestRouter::default(),
+    )
+    .await;
+
+    let cached_tools = manager.list_all_tools().await;
+    assert_eq!(
+        cached_tools
+            .iter()
+            .map(|tool| tool.callable_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["search"]
+    );
+    assert!(
+        !manager.clients["docs"]
+            .startup_started
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(
+        !manager.clients["docs"]
+            .startup_complete
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+
+    assert!(
+        !manager
+            .wait_for_server_ready("docs", Duration::from_secs(1))
+            .await
+    );
+    assert!(
+        manager.clients["docs"]
+            .startup_started
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(
+        manager.clients["docs"]
+            .startup_complete
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+}
+
+#[test]
 fn tool_catalog_cache_bypasses_remote_sourced_environment_variables() {
     let cache = McpToolCatalogCache::default();
     let runtime_context = McpRuntimeContext::new(
@@ -842,6 +984,7 @@ fn tool_catalog_cache_bypasses_remote_sourced_environment_variables() {
                 /*resolved_environment*/ None,
                 &ElicitationCapability::default(),
                 /*supports_openai_form_elicitation*/ false,
+                McpToolCatalogPersistence::Disabled,
             )
             .is_none()
     );
@@ -869,6 +1012,7 @@ async fn list_available_server_infos_uses_cache_while_client_is_pending() {
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             tool_filter: ToolFilter::default(),
+            startup_started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup_reconnect: None,
             tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
@@ -971,6 +1115,7 @@ async fn list_all_tools_blocks_while_client_is_pending_without_cached_tools() {
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             tool_filter: ToolFilter::default(),
+            startup_started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup_reconnect: None,
             tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
@@ -1027,6 +1172,7 @@ async fn shutdown_cancels_pending_tool_listing() {
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             tool_filter: ToolFilter::default(),
+            startup_started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup_reconnect: None,
             tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
@@ -1075,6 +1221,7 @@ async fn shutdown_continues_after_caller_is_aborted() {
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             tool_filter: ToolFilter::default(),
+            startup_started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup_reconnect: None,
             tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
@@ -1129,6 +1276,7 @@ async fn list_all_tools_does_not_block_when_shared_codex_apps_cache_is_empty() {
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             tool_filter: ToolFilter::default(),
+            startup_started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup_reconnect: None,
             tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
@@ -1183,6 +1331,7 @@ async fn list_all_tools_uses_shared_codex_apps_cache_when_client_startup_fails()
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             tool_filter: ToolFilter::default(),
+            startup_started: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             startup_complete,
             startup_reconnect: None,
             tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
@@ -1613,6 +1762,7 @@ async fn no_local_runtime_fails_local_stdio_but_keeps_local_http_server() {
         codex_home.path().to_path_buf(),
         ConnectorRuntimeManager::<ToolInfo>::default(),
         McpToolCatalogCache::default(),
+        McpStartupStrategy::Eager,
         ConnectorRuntimeContextKey::personal(
             /*account_id*/ None, /*chatgpt_user_id*/ None,
         ),

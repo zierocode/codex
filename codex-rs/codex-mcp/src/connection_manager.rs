@@ -31,6 +31,7 @@ use crate::runtime::emit_duration;
 use crate::server::EffectiveMcpServer;
 use crate::server::McpServerMetadata;
 use crate::tool_catalog_cache::McpToolCatalogCache;
+use crate::tool_catalog_cache::McpToolCatalogPersistence;
 use crate::tools::ToolInfo;
 use crate::tools::filter_tools;
 use crate::tools::normalize_tools_for_model_with_prefix;
@@ -88,6 +89,13 @@ const MCP_UI_META_KEY: &str = "ui";
 const MCP_UI_VISIBILITY_META_KEY: &str = "visibility";
 const MCP_UI_MODEL_VISIBILITY: &str = "model";
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum McpStartupStrategy {
+    #[default]
+    Eager,
+    LazyWithPersistentCatalog,
+}
+
 /// Returns whether a tool may be included in model-facing tool declarations.
 ///
 /// Tools without visibility metadata remain visible.
@@ -140,6 +148,7 @@ impl McpConnectionManager {
         codex_home: PathBuf,
         codex_apps_tools_cache: ConnectorRuntimeManager<ToolInfo>,
         tool_catalog_cache: McpToolCatalogCache,
+        startup_strategy: McpStartupStrategy,
         codex_apps_tools_cache_key: ConnectorRuntimeContextKey,
         prefix_mcp_tool_names: bool,
         client_elicitation_capability: ElicitationCapability,
@@ -182,19 +191,9 @@ impl McpConnectionManager {
             .into_iter()
             .filter(|(_, server)| server.enabled())
         {
+            let server_required = server.required();
             server_metadata.insert(server_name.clone(), McpServerMetadata::from(&server));
             let cancel_token = startup_cancellation_token.child_token();
-            if let Some(tx_event) = tx_event.as_ref() {
-                let _ = emit_update(
-                    startup_submit_id.as_str(),
-                    tx_event,
-                    McpStartupUpdateEvent {
-                        server: server_name.clone(),
-                        status: McpStartupStatus::Starting,
-                    },
-                )
-                .await;
-            }
             let configured_config = server.configured_config().cloned();
             let resolved_environment = configured_config.as_ref().map_or_else(
                 || Ok(None),
@@ -250,6 +249,14 @@ impl McpConnectionManager {
                     environment.as_ref(),
                     &client_elicitation_capability,
                     supports_openai_form_elicitation,
+                    match startup_strategy {
+                        McpStartupStrategy::Eager => McpToolCatalogPersistence::Disabled,
+                        McpStartupStrategy::LazyWithPersistentCatalog => {
+                            McpToolCatalogPersistence::Enabled {
+                                codex_home: codex_home.clone(),
+                            }
+                        }
+                    },
                 )
             } else {
                 None
@@ -273,7 +280,24 @@ impl McpConnectionManager {
                 client_elicitation_capability.clone(),
                 supports_openai_form_elicitation,
             );
+            let defer_startup = startup_strategy == McpStartupStrategy::LazyWithPersistentCatalog
+                && !server_required
+                && async_managed_client.has_cached_tools();
             clients.insert(server_name.clone(), async_managed_client.clone());
+            if defer_startup {
+                continue;
+            }
+            if let Some(tx_event) = tx_event.as_ref() {
+                let _ = emit_update(
+                    startup_submit_id.as_str(),
+                    tx_event,
+                    McpStartupUpdateEvent {
+                        server: server_name.clone(),
+                        status: McpStartupStatus::Starting,
+                    },
+                )
+                .await;
+            }
             let tx_event = tx_event.clone();
             let submit_id = startup_submit_id.clone();
             join_set.spawn(async move {
